@@ -239,6 +239,15 @@ func (s *Store) Snapshot() map[string]EdgeState {
 	return snap
 }
 
+// HasEdge reports whether edgeID is in the static edge list.
+func (s *Store) HasEdge(edgeID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	_, ok := s.edges[edgeID]
+	return ok
+}
+
 // EdgeURLs returns a copy of the configured edge ID to URL mapping.
 func (s *Store) EdgeURLs() map[string]string {
 	s.mu.RLock()

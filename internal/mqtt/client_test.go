@@ -10,10 +10,11 @@ import (
 	"testing"
 
 	"github.com/fingernailz/controller/internal/logging"
+	"github.com/fingernailz/controller/internal/logs"
 	"github.com/fingernailz/controller/internal/store"
 )
 
-func newTestHandler(level slog.Level) (*Handler, *store.Store, *bytes.Buffer) {
+func newTestHandler(level slog.Level) (*Handler, *store.Store, *logs.Buffer, *bytes.Buffer) {
 	var buf bytes.Buffer
 	logger := logging.New(&buf, level)
 	edgeStore := store.New(map[string]string{
@@ -22,7 +23,8 @@ func newTestHandler(level slog.Level) (*Handler, *store.Store, *bytes.Buffer) {
 		"edge3": "http://edge3:8003",
 		"edge4": "http://edge4:8004",
 	})
-	return NewHandler(edgeStore, logger), edgeStore, &buf
+	logBuf := logs.New(100)
+	return NewHandler(edgeStore, logBuf, logger), edgeStore, logBuf, &buf
 }
 
 func parseLogLines(t *testing.T, buf *bytes.Buffer) []map[string]any {
@@ -51,6 +53,7 @@ func TestParseTopic(t *testing.T) {
 	}{
 		{"edges/edge1/report", "edge1", "report"},
 		{"edges/edge2/status", "edge2", "status"},
+		{"edges/edge3/log", "edge3", "log"},
 		{"edges/edge9/report", "edge9", "report"},
 	}
 	for _, tc := range valid {
@@ -76,7 +79,7 @@ func TestParseTopic(t *testing.T) {
 }
 
 func TestHandleMessageReportValid(t *testing.T) {
-	h, s, logBuf := newTestHandler(slog.LevelDebug)
+	h, s, logBuf, outBuf := newTestHandler(slog.LevelDebug)
 
 	// edge_id omitted: taken from topic; zero values allowed.
 	h.HandleMessage("edges/edge1/report", []byte(`{"queue_len":0,"cpu_util":0,"ts":1712345678}`))
@@ -98,13 +101,18 @@ func TestHandleMessageReportValid(t *testing.T) {
 	}
 
 	foundDebug := false
-	for _, r := range parseLogLines(t, logBuf) {
+	for _, r := range parseLogLines(t, outBuf) {
 		if r["level"] == "DEBUG" && r["msg"] == "report accepted" && r["edge_id"] == "edge1" {
 			foundDebug = true
 		}
 	}
 	if !foundDebug {
-		t.Fatalf("expected DEBUG report accepted log for edge1, got: %s", logBuf.String())
+		t.Fatalf("expected DEBUG report accepted log for edge1, got: %s", outBuf.String())
+	}
+
+	buffered := logBuf.Query(logs.Query{EdgeID: "edge1"})
+	if len(buffered) != 1 || buffered[0].Level != "debug" {
+		t.Fatalf("expected buffered debug event for edge1, got %+v", buffered)
 	}
 }
 
@@ -127,7 +135,7 @@ func TestHandleMessageReportValidationErrors(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			h, s, logBuf := newTestHandler(slog.LevelInfo)
+			h, s, _, logBuf := newTestHandler(slog.LevelInfo)
 			h.HandleMessage(tc.topic, []byte(tc.payload))
 
 			for id, st := range s.Snapshot() {
@@ -150,7 +158,7 @@ func TestHandleMessageReportValidationErrors(t *testing.T) {
 }
 
 func TestHandleMessageStatus(t *testing.T) {
-	h, s, logBuf := newTestHandler(slog.LevelInfo)
+	h, s, logBuf, outBuf := newTestHandler(slog.LevelInfo)
 
 	if s.Snapshot()["edge1"].Alive {
 		t.Fatalf("expected edge1 alive=false initially")
@@ -176,7 +184,7 @@ func TestHandleMessageStatus(t *testing.T) {
 
 	h.HandleMessage("bad/topic", []byte("online"))
 
-	records := parseLogLines(t, logBuf)
+	records := parseLogLines(t, outBuf)
 	var sawInvalidStatus, sawUnknownEdge, sawInvalidTopic bool
 	for _, r := range records {
 		if r["level"] == "WARN" && r["reason"] == "invalid status" && r["edge_id"] == "edge1" {
@@ -191,12 +199,66 @@ func TestHandleMessageStatus(t *testing.T) {
 	}
 	if !sawInvalidStatus || !sawUnknownEdge || !sawInvalidTopic {
 		t.Fatalf("missing expected WARN logs (invalidStatus=%v unknownEdge=%v invalidTopic=%v): %s",
-			sawInvalidStatus, sawUnknownEdge, sawInvalidTopic, logBuf.String())
+			sawInvalidStatus, sawUnknownEdge, sawInvalidTopic, outBuf.String())
+	}
+
+	edge1Logs := logBuf.Query(logs.Query{EdgeID: "edge1"})
+	if len(edge1Logs) < 3 {
+		t.Fatalf("expected edge1 status events in buffer, got %+v", edge1Logs)
+	}
+	ctrlLogs := logBuf.Query(logs.Query{EdgeID: logs.ControllerEdgeID})
+	if len(ctrlLogs) != 1 || ctrlLogs[0].Level != "warn" {
+		t.Fatalf("expected unknown edge status rejection under controller, got %+v", ctrlLogs)
+	}
+}
+
+func TestHandleMessageLog(t *testing.T) {
+	h, _, logBuf, outBuf := newTestHandler(slog.LevelInfo)
+
+	h.HandleMessage("edges/edge1/log", []byte(`{"ts":1712345678,"level":"ERROR","msg":"cache write failed"}`))
+	entries := logBuf.Query(logs.Query{EdgeID: "edge1"})
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 buffered log for edge1, got %+v", entries)
+	}
+	if entries[0].TS != 1712345678 || entries[0].Level != "error" || entries[0].EdgeID != "edge1" || entries[0].Msg != "cache write failed" {
+		t.Fatalf("unexpected buffered log entry: %+v", entries[0])
+	}
+
+	h.HandleMessage("edges/edge9/log", []byte(`{"ts":1712345679,"level":"warn","msg":"spoofed"}`))
+	h.HandleMessage("edges/edge1/log", []byte(`{bad-json`))
+	h.HandleMessage("edges/edge1/log", []byte(`{"ts":1712345680,"level":"trace","msg":"bad level"}`))
+
+	if unknown := logBuf.Query(logs.Query{EdgeID: "edge9"}); len(unknown) != 0 {
+		t.Fatalf("unknown edge log must not be stored under edge9, got %+v", unknown)
+	}
+	ctrl := logBuf.Query(logs.Query{EdgeID: logs.ControllerEdgeID})
+	if len(ctrl) != 1 {
+		t.Fatalf("expected unknown edge rejection recorded under controller, got %+v", ctrl)
+	}
+
+	var sawUnknown, sawInvalidJSON, sawInvalidLevel bool
+	for _, r := range parseLogLines(t, outBuf) {
+		if r["level"] == "WARN" && r["msg"] == "log rejected" {
+			switch r["reason"] {
+			case "unknown edge_id":
+				if r["edge_id"] == "edge9" {
+					sawUnknown = true
+				}
+			case "invalid JSON":
+				sawInvalidJSON = true
+			case "invalid level":
+				sawInvalidLevel = true
+			}
+		}
+	}
+	if !sawUnknown || !sawInvalidJSON || !sawInvalidLevel {
+		t.Fatalf("missing expected log rejection WARN lines (unknown=%v invalidJSON=%v invalidLevel=%v): %s",
+			sawUnknown, sawInvalidJSON, sawInvalidLevel, outBuf.String())
 	}
 }
 
 func TestHandleMessageConcurrent(t *testing.T) {
-	h, s, _ := newTestHandler(slog.LevelInfo)
+	h, s, _, _ := newTestHandler(slog.LevelInfo)
 	ids := []string{"edge1", "edge2", "edge3", "edge4"}
 
 	var wg sync.WaitGroup
@@ -227,7 +289,7 @@ func TestHandleMessageConcurrent(t *testing.T) {
 }
 
 func TestNewClientValidation(t *testing.T) {
-	h, _, _ := newTestHandler(slog.LevelInfo)
+	h, _, _, _ := newTestHandler(slog.LevelInfo)
 	invalid := []string{"", "localhost:1883", "http://broker:1883", "tcp://"}
 	for _, u := range invalid {
 		if _, err := NewClient(u, h, h.logger); err == nil {

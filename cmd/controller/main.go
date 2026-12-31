@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/fingernailz/controller/internal/logging"
+	"github.com/fingernailz/controller/internal/logs"
 	"github.com/fingernailz/controller/internal/mqtt"
 	"github.com/fingernailz/controller/internal/server"
 	"github.com/fingernailz/controller/internal/store"
@@ -52,13 +53,20 @@ func main() {
 		os.Exit(1)
 	}
 
+	logsBufferSize, err := logs.ParseBufferSize(os.Getenv("LOGS_BUFFER_SIZE"))
+	if err != nil {
+		logger.Error("startup failed", "service", serviceName, "error", err.Error())
+		os.Exit(1)
+	}
+
 	edgeStore := store.New(edges)
-	handler := server.New(edgeStore, logger)
+	logBuf := logs.New(logsBufferSize)
+	handler := server.New(edgeStore, logBuf, logger)
 
 	brokerURL := strings.TrimSpace(os.Getenv("MQTT_BROKER_URL"))
 	var mqttClient *mqtt.Client
 	if brokerURL != "" {
-		mqttHandler := mqtt.NewHandler(edgeStore, logger)
+		mqttHandler := mqtt.NewHandler(edgeStore, logBuf, logger)
 		mqttClient, err = mqtt.NewClient(brokerURL, mqttHandler, logger)
 		if err != nil {
 			logger.Error("startup failed", "service", serviceName, "error", err.Error())
@@ -81,6 +89,7 @@ func main() {
 		"log_level", rawLevel,
 		"edges", edgeStore.EdgeURLs(),
 		"mqtt_broker", brokerURL,
+		"logs_buffer_size", logsBufferSize,
 	)
 
 	errCh := make(chan error, 1)
